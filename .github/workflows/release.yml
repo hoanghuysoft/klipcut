@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create & publish (e.g. v0.1.0). Leave empty for artifact-only build."
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -16,6 +22,17 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            $tag = "${{ inputs.tag }}".Trim()
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Install latest stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -33,9 +50,11 @@ jobs:
           name: KlipCut-Portable-win64
           path: dist/KlipCut-Portable-win64.zip
 
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Create Tag & GitHub Release
+        if: steps.meta.outputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: dist/KlipCut-Portable-win64.zip
           generate_release_notes: true

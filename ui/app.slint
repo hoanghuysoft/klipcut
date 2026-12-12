@@ -1,0 +1,755 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+
+export struct CutSegment {
+    index: int,
+    start-text: string,
+    end-text: string,
+    duration-text: string,
+    start-sec: float,
+    end-sec: float,
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> accent-purple: false;
+    in property <bool> enabled: true;
+    in property <length> min-w: 0px;
+    callback clicked();
+
+    min-width: root.min-w;
+    height: 34px;
+    border-radius: 8px;
+    border-width: root.primary || root.accent-purple ? 0px : 1px;
+    border-color: #2f3542;
+    background: !root.enabled
+        ? #1c2028
+        : root.accent-purple
+            ? (ta.pressed ? #6d28d9 : ta.has-hover ? #8b5cf6 : #7c3aed)
+            : root.primary
+                ? (ta.pressed ? #1d4ed8 : ta.has-hover ? #3b82f6 : #2563eb)
+                : (ta.pressed ? #262c38 : ta.has-hover ? #2c3342 : #202530);
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: !root.enabled ? #5a6475 : #f8fafc;
+            font-size: 13px;
+            font-weight: root.primary || root.accent-purple ? 600 : 500;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component StepButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 30px;
+    min-width: 54px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: #2b3140;
+    background: !root.enabled
+        ? #171a21
+        : (ta.pressed ? #252c3a : ta.has-hover ? #283040 : #1d222d);
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: !root.enabled ? #4b5563 : #dbe4f0;
+            font-size: 12px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component ModePill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <color> active-bg: #0f2922;
+    in property <color> active-border: #10b981;
+    in property <color> active-fg: #34d399;
+    callback clicked();
+
+    height: 28px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.active ? root.active-border : #2a3140;
+    background: root.active ? root.active-bg : (ta.has-hover ? #222836 : #181d27);
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: root.active ? root.active-fg : #94a3b8;
+            font-size: 11px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "KlipCut — Lossless & Smart Video Cutter";
+    preferred-width: 1140px;
+    preferred-height: 770px;
+    min-width: 900px;
+    min-height: 630px;
+    background: #0f1218;
+
+    // Video & FFmpeg state
+    in property <bool> ffmpeg-ready: false;
+    in property <string> ffmpeg-badge: "Checking FFmpeg...";
+    in property <bool> has-video: false;
+    in property <bool> is-busy: false;
+    in property <string> video-name: "No video loaded";
+    in property <string> video-meta: "Open an MP4, MKV, MOV, or WebM file to start cutting";
+    in property <image> preview-frame;
+    in property <bool> has-preview: false;
+
+    // Timeline state
+    in property <float> duration-sec: 0.0;
+    in-out property <float> playhead-sec: 0.0;
+    in-out property <float> in-sec: 0.0;
+    in-out property <float> out-sec: 0.0;
+    in property <string> playhead-text: "00:00:00.000";
+    in property <string> duration-text: "00:00:00.000";
+    in-out property <string> in-text: "00:00:00.000";
+    in-out property <string> out-text: "00:00:00.000";
+    in property <string> clip-duration-text: "00:00:00.000";
+    in property <bool> near-keyframe: false;
+    in property <[float]> keyframe-positions: [];
+
+    // Cut mode: 0 = Keyframe Snap (Lossless), 1 = Smart Cut (Frame-Accurate Hybrid), 2 = Exact Copy
+    in-out property <int> cut-mode: 0;
+    in property <string> mode-hint: "Keyframe Snap: 100% stream copy, snaps In-point to nearest keyframe.";
+    in property <[CutSegment]> segments: [];
+    in property <string> status-text: "Ready. Choose Keyframe Snap (100% lossless) or Smart Cut (frame-accurate hybrid).";
+    in property <bool> status-is-error: false;
+
+    // Callbacks into Rust
+    callback open-video();
+    callback seek-normalized(float);
+    callback step-frames(int);
+    callback step-seconds(float);
+    callback step-keyframe(int);
+    callback set-in-at-playhead();
+    callback set-out-at-playhead();
+    callback apply-in-text(string);
+    callback apply-out-text(string);
+    callback set-cut-mode(int);
+    callback add-segment();
+    callback remove-segment(int);
+    callback jump-to-segment(int);
+    callback export-current();
+    callback export-segments-merged();
+    callback export-segments-separate();
+
+    // Keyboard shortcuts (I = Set In, O = Set Out, Left/Right = +/- 1 Frame, Shift+Left/Right = +/- Keyframe)
+    FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if (!root.has-video || root.is-busy) {
+                return reject;
+            }
+            if (event.text == "i" || event.text == "I") {
+                root.set-in-at-playhead();
+                return accept;
+            }
+            if (event.text == "o" || event.text == "O") {
+                root.set-out-at-playhead();
+                return accept;
+            }
+            if (event.text == Key.LeftArrow) {
+                if (event.modifiers.shift) {
+                    root.step-keyframe(-1);
+                } else {
+                    root.step-frames(-1);
+                }
+                return accept;
+            }
+            if (event.text == Key.RightArrow) {
+                if (event.modifiers.shift) {
+                    root.step-keyframe(1);
+                } else {
+                    root.step-frames(1);
+                }
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            // ── Top Header Bar ──
+            Rectangle {
+                height: 54px;
+                border-radius: 12px;
+                background: #161b24;
+                border-width: 1px;
+                border-color: #242b38;
+
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: start;
+
+                        ActionButton {
+                            label: "Open Video";
+                            primary: !root.has-video;
+                            enabled: root.ffmpeg-ready && !root.is-busy;
+                            min-w: 108px;
+                            clicked => { root.open-video(); }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: root.video-name;
+                                color: #f1f5f9;
+                                font-size: 14px;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.video-meta;
+                                color: #94a3b8;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: end;
+
+                        Rectangle {
+                            height: 26px;
+                            border-radius: 13px;
+                            background: root.ffmpeg-ready ? #0f2922 : #33191d;
+                            border-width: 1px;
+                            border-color: root.ffmpeg-ready ? #1b5e4a : #7f1d1d;
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                alignment: center;
+                                Text {
+                                    text: root.ffmpeg-badge;
+                                    color: root.ffmpeg-ready ? #34d399 : #fca5a5;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        ActionButton {
+                            label: root.is-busy
+                                ? "Working..."
+                                : (root.cut-mode == 1 ? "Export Smart Cut" : "Export Lossless Cut");
+                            primary: root.has-video && root.cut-mode != 1;
+                            accent-purple: root.has-video && root.cut-mode == 1;
+                            enabled: root.has-video && !root.is-busy;
+                            min-w: 160px;
+                            clicked => { root.export-current(); }
+                        }
+                    }
+                }
+            }
+
+            // ── Main Split Content: Preview + Side Segment Panel ──
+            HorizontalLayout {
+                spacing: 12px;
+                vertical-stretch: 1;
+
+                // Video Frame Preview Canvas
+                Rectangle {
+                    horizontal-stretch: 3;
+                    border-radius: 12px;
+                    background: #090b10;
+                    border-width: 1px;
+                    border-color: #222936;
+                    clip: true;
+
+                    if root.has-preview: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.preview-frame;
+                        image-fit: contain;
+                    }
+
+                    if !root.has-preview: VerticalLayout {
+                        alignment: center;
+                        spacing: 8px;
+                        Text {
+                            text: root.has-video ? "Decoding preview frame..." : "Portable Lossless & Smart Video Cutter";
+                            color: #cbd5e1;
+                            font-size: 18px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "Pure stream copy (-c copy) or frame-accurate Smart Cut · Powered by Rust, Slint & FFmpeg";
+                            color: #64748b;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    // Top-left Timecode & Keyframe HUD overlay
+                    if root.has-video: Rectangle {
+                        x: 12px;
+                        y: 12px;
+                        height: 28px;
+                        border-radius: 7px;
+                        background: #0b0e14cc;
+                        border-width: 1px;
+                        border-color: root.near-keyframe ? #10b98188 : #33415588;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            alignment: center;
+
+                            Text {
+                                text: root.playhead-text + " / " + root.duration-text;
+                                color: #f8fafc;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                text: root.near-keyframe ? "● KEYFRAME" : "○ Inter-frame";
+                                color: root.near-keyframe ? #34d399 : #94a3b8;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                // Right Sidebar: Cut Segments Queue
+                Rectangle {
+                    width: 280px;
+                    border-radius: 12px;
+                    background: #161b24;
+                    border-width: 1px;
+                    border-color: #242b38;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: "Cut Segments (" + root.segments.length + ")";
+                                color: #e2e8f0;
+                                font-size: 13px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            StepButton {
+                                label: "+ Add Current";
+                                enabled: root.has-video && !root.is-busy;
+                                clicked => { root.add-segment(); }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 1px;
+                            background: #242b38;
+                        }
+
+                        if root.segments.length == 0: VerticalLayout {
+                            vertical-stretch: 1;
+                            alignment: center;
+                            spacing: 6px;
+                            Text {
+                                text: "Single-Clip Mode";
+                                color: #94a3b8;
+                                font-size: 13px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: "Export the current In/Out range directly, or click \"+ Add Current\" to queue multiple segments for batch export or merging.";
+                                color: #64748b;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                            }
+                        }
+
+                        if root.segments.length > 0: ScrollView {
+                            vertical-stretch: 1;
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                alignment: start;
+
+                                for seg in root.segments: Rectangle {
+                                    height: 54px;
+                                    border-radius: 8px;
+                                    background: #1d2330;
+                                    border-width: 1px;
+                                    border-color: #2c3547;
+
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        spacing: 6px;
+                                        alignment: space-between;
+
+                                        TouchArea {
+                                            horizontal-stretch: 1;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.jump-to-segment(seg.index); }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                spacing: 2px;
+                                                Text {
+                                                    text: "#" + (seg.index + 1) + "  (" + seg.duration-text + ")";
+                                                    color: #60a5fa;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                }
+                                                Text {
+                                                    text: seg.start-text + " → " + seg.end-text;
+                                                    color: #e2e8f0;
+                                                    font-size: 11px;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+
+                                        StepButton {
+                                            label: "✕";
+                                            enabled: !root.is-busy;
+                                            clicked => { root.remove-segment(seg.index); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.segments.length > 0: VerticalLayout {
+                            spacing: 6px;
+                            ActionButton {
+                                label: "Merge All Segments";
+                                primary: root.cut-mode != 1;
+                                accent-purple: root.cut-mode == 1;
+                                enabled: !root.is-busy;
+                                clicked => { root.export-segments-merged(); }
+                            }
+                            ActionButton {
+                                label: "Export Each as Separate Clip";
+                                enabled: !root.is-busy;
+                                clicked => { root.export-segments-separate(); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── Interactive Precision Timeline Panel ──
+            Rectangle {
+                height: 196px;
+                border-radius: 12px;
+                background: #161b24;
+                border-width: 1px;
+                border-color: #242b38;
+
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+
+                    // Scrubber Track with Keyframe Ticks & Selected Cut Range
+                    Rectangle {
+                        height: 44px;
+                        border-radius: 8px;
+                        background: #0d1017;
+                        border-width: 1px;
+                        border-color: #262e3d;
+                        clip: true;
+
+                        // Selected [In -> Out] Highlight Region
+                        if root.has-video && root.duration-sec > 0.0: Rectangle {
+                            x: (root.in-sec / root.duration-sec) * parent.width;
+                            y: 0px;
+                            width: max(2px, ((root.out-sec - root.in-sec) / root.duration-sec) * parent.width);
+                            height: parent.height;
+                            background: root.cut-mode == 1 ? #7c3aed44 : #2563eb44;
+                            border-width: 1px;
+                            border-color: root.cut-mode == 1 ? #8b5cf6aa : #3b82f6aa;
+                        }
+
+                        // Keyframe Markers along bottom edge
+                        for kf in root.keyframe-positions: Rectangle {
+                            x: kf * parent.width;
+                            y: parent.height - 9px;
+                            width: 2px;
+                            height: 9px;
+                            background: #10b98188;
+                        }
+
+                        // In Marker Flag
+                        if root.has-video && root.duration-sec > 0.0: Rectangle {
+                            x: (root.in-sec / root.duration-sec) * parent.width - 2px;
+                            y: 0px;
+                            width: 4px;
+                            height: parent.height;
+                            background: #22c55e;
+                        }
+
+                        // Out Marker Flag
+                        if root.has-video && root.duration-sec > 0.0: Rectangle {
+                            x: (root.out-sec / root.duration-sec) * parent.width - 2px;
+                            y: 0px;
+                            width: 4px;
+                            height: parent.height;
+                            background: #f59e0b;
+                        }
+
+                        // Playhead Needle
+                        if root.has-video && root.duration-sec > 0.0: Rectangle {
+                            x: (root.playhead-sec / root.duration-sec) * parent.width - 1px;
+                            y: 0px;
+                            width: 2px;
+                            height: parent.height;
+                            background: #f8fafc;
+                        }
+
+                        scrub-ta := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            enabled: root.has-video && !root.is-busy;
+                            mouse-cursor: root.has-video ? pointer : default;
+
+                            pointer-event(event) => {
+                                if (event.kind == PointerEventKind.down || (event.kind == PointerEventKind.move && self.pressed)) {
+                                    if (self.width > 0px) {
+                                        root.seek-normalized(clamp(self.mouse-x / self.width, 0.0, 1.0));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Precision Transport Controls
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            StepButton {
+                                label: "⏮ Prev KF";
+                                enabled: root.has-video && !root.is-busy;
+                                clicked => { root.step-keyframe(-1); }
+                            }
+                            StepButton {
+                                label: "-1s";
+                                enabled: root.has-video && !root.is-busy;
+                                clicked => { root.step-seconds(-1.0); }
+                            }
+                            StepButton {
+                                label: "◀ -1f";
+                                enabled: root.has-video && !root.is-busy;
+                                clicked => { root.step-frames(-1); }
+                            }
+                            StepButton {
+                                label: "+1f ▶";
+                                enabled: root.has-video && !root.is-busy;
+                                clicked => { root.step-frames(1); }
+                            }
+                            StepButton {
+                                label: "+1s";
+                                enabled: root.has-video && !root.is-busy;
+                                clicked => { root.step-seconds(1.0); }
+                            }
+                            StepButton {
+                                label: "Next KF ⏭";
+                                enabled: root.has-video && !root.is-busy;
+                                clicked => { root.step-keyframe(1); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ActionButton {
+                                label: "Set In [I]";
+                                enabled: root.has-video && !root.is-busy;
+                                clicked => { root.set-in-at-playhead(); }
+                            }
+                            ActionButton {
+                                label: "Set Out [O]";
+                                enabled: root.has-video && !root.is-busy;
+                                clicked => { root.set-out-at-playhead(); }
+                            }
+                        }
+                    }
+
+                    // Exact Timecode Inputs + 3-Way Cut Mode Selector
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            Text {
+                                text: "In:";
+                                color: #4ade80;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            LineEdit {
+                                width: 118px;
+                                height: 30px;
+                                text <=> root.in-text;
+                                enabled: root.has-video && !root.is-busy;
+                                accepted(val) => { root.apply-in-text(val); }
+                            }
+
+                            Text {
+                                text: "Out:";
+                                color: #fbbf24;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            LineEdit {
+                                width: 118px;
+                                height: 30px;
+                                text <=> root.out-text;
+                                enabled: root.has-video && !root.is-busy;
+                                accepted(val) => { root.apply-out-text(val); }
+                            }
+
+                            Text {
+                                text: "Clip: " + root.clip-duration-text;
+                                color: #94a3b8;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: end;
+
+                            ModePill {
+                                label: "Keyframe Snap";
+                                active: root.cut-mode == 0;
+                                active-bg: #0f2922;
+                                active-border: #10b981;
+                                active-fg: #34d399;
+                                clicked => { root.set-cut-mode(0); }
+                            }
+                            ModePill {
+                                label: "Smart Cut (Frame-Exact)";
+                                active: root.cut-mode == 1;
+                                active-bg: #23173b;
+                                active-border: #8b5cf6;
+                                active-fg: #c4b5fd;
+                                clicked => { root.set-cut-mode(1); }
+                            }
+                            ModePill {
+                                label: "Exact Copy";
+                                active: root.cut-mode == 2;
+                                active-bg: #2e2414;
+                                active-border: #f59e0b;
+                                active-fg: #fcd34d;
+                                clicked => { root.set-cut-mode(2); }
+                            }
+                        }
+                    }
+
+                    // Dynamic Cut Mode Hint Line
+                    Text {
+                        text: root.mode-hint;
+                        color: root.cut-mode == 1 ? #c4b5fd : #64748b;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // ── Status Bar ──
+            Rectangle {
+                height: 28px;
+                border-radius: 8px;
+                background: root.status-is-error ? #2e1518 : #141922;
+                border-width: 1px;
+                border-color: root.status-is-error ? #7f1d1d : #202735;
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    alignment: space-between;
+                    Text {
+                        text: root.status-text;
+                        color: root.status-is-error ? #fca5a5 : #94a3b8;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: "Shortcuts: ←/→ ±1 frame · Shift+←/→ ±Keyframe · I/O Set In/Out";
+                        color: #475569;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
